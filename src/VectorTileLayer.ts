@@ -1,4 +1,4 @@
-import { computed, defineComponent, h, shallowRef, watch, watchEffect, type PropType } from 'vue';
+import { computed, defineComponent, h, onBeforeUnmount, shallowRef, watch, watchEffect, type PropType } from 'vue';
 import {
     TileServerRegistry,
     createRasterLayerState,
@@ -6,18 +6,22 @@ import {
     RasterTilePreferenceKey,
     VectorStyleSupportKey,
     type AttributionRule,
+    type GeoPoint,
     type RasterLayerState,
 } from '@mapconductor/js-sdk-core';
-import { RasterLayer, useMapContext, useMapServiceRegistry, type SdkComponent } from '@mapconductor/js-sdk-vue';
+import { RasterLayer, mapContextInternal, useMapContext, useMapServiceRegistry, type SdkComponent } from '@mapconductor/js-sdk-vue';
 import {
     HANDOVER_MS,
     PMTILES_RELEASE_MS,
     PMTilesSources,
     VectorTileProvider,
     devicePixelRatioClamped,
+    geoPackageFeatureAt,
+    serveGeoPackages,
     servePMTiles,
     styleAttributions,
     styleText,
+    type VectorTileFeature,
 } from '@mapconductor/js-vectortile';
 import { NO_STYLE_RULES, type StyleRules } from '@mapconductor/js-vectorstyle';
 
@@ -67,6 +71,19 @@ export interface VectorTileLayerProps {
      */
     onDiagnostics?: (messages: string[]) => void;
     /**
+     * Where the ground sits among the map's raster layers; a higher value is
+     * drawn above a lower one. The labels are drawn 1000 above it. As
+     * react-vectortile's; not used with `asBasemap` on a map that draws the
+     * style itself.
+     */
+    zIndex?: number;
+    /**
+     * Told of the feature a map click hits in a `geopackage://` source, and
+     * where (react-vectortile's `onClick`). Map clicks are not taken: the
+     * map's own `onMapClick` still runs, first.
+     */
+    onClick?: (feature: VectorTileFeature, position: GeoPoint) => void;
+    /**
      * The style is the basemap, not a layer over one.
      *
      * On a map that renders vector styles itself (MapLibre, Mapbox, MapTiler
@@ -79,6 +96,8 @@ export interface VectorTileLayerProps {
 }
 
 const clamp = (value: number): number => Math.min(1, Math.max(0, value));
+/** How far above the ground the labels are drawn (react-vectortile's LABEL_Z_OFFSET). */
+const LABEL_Z_OFFSET = 1000;
 
 /**
  * Draws a MapLibre vector style on any map backend, by rendering it to raster
@@ -104,6 +123,8 @@ export const VectorTileLayer = defineComponent({
         maxZoom: { type: Number, default: 22 },
         headers: Object as PropType<Record<string, string>>,
         onDiagnostics: Function as PropType<(messages: string[]) => void>,
+        zIndex: { type: Number, default: 0 },
+        onClick: Function as PropType<(feature: VectorTileFeature, position: GeoPoint) => void>,
         asBasemap: { type: Boolean, default: undefined },
     },
     setup(props) {
@@ -141,6 +162,8 @@ export const VectorTileLayer = defineComponent({
 
         const tileServer = TileServerRegistry.get();
         let provider: VectorTileProvider | null = null;
+        /** The routes serving the `geopackage://` sources of the style drawn now (raster path). */
+        let geoPackageReleases: (() => void)[] = [];
         const ready = shallowRef(false);
 
         /** The credits the style's sources ask for, carried by the layers themselves. */
@@ -191,8 +214,15 @@ export const VectorTileLayer = defineComponent({
                     tileServer.startServiceWorker('/tile-sw.js');
                     await tileServer.waitForController();
 
+                    const releases: (() => void)[] = [];
+                    const style = await serveGeoPackages(await drawnStyle(report), props.headers, tileServer, releases, report);
+                    if (cancelled) {
+                        releases.forEach((done) => done());
+                        return;
+                    }
+                    geoPackageReleases = releases;
                     const created = await VectorTileProvider.create({
-                        style: await drawnStyle(report),
+                        style,
                         tileSize: pixelSize,
                         displayTileSize: size,
                         cacheBytes: 48 * 1024 * 1024,
@@ -230,6 +260,7 @@ export const VectorTileLayer = defineComponent({
                     tileServer.unregister(labelRoute);
                     provider?.dispose();
                     provider = null;
+                    geoPackageReleases.splice(0).forEach((done) => done());
                 });
             },
             { immediate: true },
@@ -245,11 +276,12 @@ export const VectorTileLayer = defineComponent({
                 const release = () => releases.splice(0).forEach((done) => done());
                 void drawnStyle(report)
                     .then(async (document) => {
-                        // `pmtiles://` sources are read here and their tiles served
-                        // from the local tile server, the same way on every map.
-                        const shown = PMTilesSources.mayName(document)
-                            ? await servePMTiles(document, props.headers, tileServer, releases)
-                            : document;
+                        // `pmtiles://` and `geopackage://` sources are read here and their
+                        // tiles served from the local tile server, the same way on every map.
+                        const withGeoPackages = await serveGeoPackages(document, props.headers, tileServer, releases, report);
+                        const shown = PMTilesSources.mayName(withGeoPackages)
+                            ? await servePMTiles(withGeoPackages, props.headers, tileServer, releases)
+                            : withGeoPackages;
                         if (cancelled) {
                             release();
                             return;
@@ -287,9 +319,15 @@ export const VectorTileLayer = defineComponent({
                 appliedStyleKey = key;
 
                 let cancelled = false;
+                const releases: (() => void)[] = [];
                 drawnStyle(report)
+                    .then((document) => serveGeoPackages(document, props.headers, tileServer, releases, report))
                     .then((document) => current.setStyle(document))
                     .then((diagnostics: string[]) => {
+                        // The routes the previous style read from go once its tiles are replaced.
+                        const previous = geoPackageReleases;
+                        geoPackageReleases = releases;
+                        setTimeout(() => previous.forEach((done) => done()), HANDOVER_MS);
                         if (cancelled) return;
                         if (diagnostics.length > 0) report(diagnostics);
                         credits.value = current.attributions.map((attribution: string) => ({ attribution }));
@@ -335,7 +373,7 @@ export const VectorTileLayer = defineComponent({
                     },
                     opacity: clamp(props.opacity),
                     visible: visible(),
-                    zIndex: 0,
+                    zIndex: props.zIndex,
                 });
                 grounds.value = [...grounds.value, next];
                 const timer = setTimeout(() => {
@@ -380,7 +418,7 @@ export const VectorTileLayer = defineComponent({
                     },
                     opacity: clamp(props.opacity),
                     visible: visible(),
-                    zIndex: 1000 + labelDepth,
+                    zIndex: props.zIndex + LABEL_Z_OFFSET + labelDepth,
                 });
                 labels.value = [...labels.value, next];
                 const timer = setTimeout(() => {
@@ -400,6 +438,39 @@ export const VectorTileLayer = defineComponent({
                 state.opacity = opacity;
                 state.visible = shown;
             }
+            for (const state of grounds.value) state.zIndex = props.zIndex;
+            labels.value.forEach((state, i) => {
+                state.zIndex = props.zIndex + LABEL_Z_OFFSET + labelDepth - (labels.value.length - 1 - i);
+            });
+        });
+
+        // Map clicks: the feature of a geopackage:// source under the point, read
+        // after the map's own onMapClick (addMapClickObserver does not take them).
+        let clickGeneration = 0;
+        watch(
+            () => [mapContext ? mapContextInternal(mapContext).controller : null, props.onClick !== undefined] as const,
+            ([controller, listens], _old, onCleanup) => {
+                if (!controller || !listens) return;
+                const stop = controller.addMapClickObserver?.((point) => {
+                    const zoom = mapContext?.state?.cameraPosition.zoom;
+                    if (zoom === undefined) return;
+                    // Only the latest click is answered.
+                    const mine = ++clickGeneration;
+                    void geoPackageFeatureAt(props.style, props.headers, point.longitude, point.latitude, zoom)
+                        .then((feature) => {
+                            if (feature && mine === clickGeneration) props.onClick?.(feature, point);
+                        })
+                        .catch((error: unknown) => report([`the clicked feature could not be read: ${String(error)}`]));
+                });
+                onCleanup(() => {
+                    clickGeneration++;
+                    stop?.();
+                });
+            },
+            { immediate: true },
+        );
+        onBeforeUnmount(() => {
+            clickGeneration++;
         });
 
         return () => {
